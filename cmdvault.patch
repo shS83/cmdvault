@@ -1,0 +1,348 @@
+diff --git a/cmdvault b/cmdvault
+index d995356..a1b7e7c 100755
+--- a/cmdvault
++++ b/cmdvault
+@@ -199,8 +199,8 @@ def update_favorite(path, command, remove=False):
+ 	FavoritesBridge(path).update(command,remove=remove)
+ 
+ 
+-def history_without(text, command):
+-	"""Remove exact logical entries, preserving untouched bytes and timestamps."""
++def history_without(text, command, replacement=None):
++	"""Remove or replace exact logical entries, preserving untouched bytes and timestamps."""
+ 	blocks = []
+ 	pending = None
+ 	for line in text.splitlines(keepends=True):
+@@ -220,6 +220,10 @@ def history_without(text, command):
+ 		body = block[1:] if re.fullmatch(r"#[0-9]+", block[0].rstrip("\r\n")) else block
+ 		value = "\n".join(line.rstrip("\r\n") for line in body)
+ 		if value == command:
++			if replacement is not None:
++				kept.extend(block[:-len(body)])
++				last = body[-1]
++				kept.append(replacement + last[len(last.rstrip("\r\n")):])
+ 			removed += 1
+ 		else:
+ 			kept.extend(block)
+@@ -227,7 +231,11 @@ def history_without(text, command):
+ 
+ 
+ def delete_history_command(path, command):
+-	"""Delete all exact matches without creating a backup containing the secret."""
++	return rewrite_history(path, command)
++
++
++def rewrite_history(path, command, replacement=None, before_commit=None):
++	"""Delete or replace all exact matches without creating a backup containing the secret."""
+ 	import fcntl
+ 	path = path.expanduser().resolve()
+ 	if not path.exists():
+@@ -235,7 +243,10 @@ def delete_history_command(path, command):
+ 	with open(str(path) + ".cmdvault.lock", "a", encoding="utf-8") as lock:
+ 		fcntl.flock(lock, fcntl.LOCK_EX)
+ 		original = path.read_bytes()
+-		cleaned, removed = history_without(original.decode("utf-8"), command)
++		text = original.decode("utf-8")
++		if replacement is not None and replacement in history_commands(text):
++			raise ValueError("That command already exists in history.")
++		cleaned, removed = history_without(text, command, replacement)
+ 		if not removed:
+ 			return 0
+ 		fd, temporary = tempfile.mkstemp(prefix=".cmdvault-history-", dir=path.parent)
+@@ -245,7 +256,11 @@ def delete_history_command(path, command):
+ 				output.flush()
+ 				os.fsync(output.fileno())
+ 			if path.read_bytes() != original:
+-				raise ValueError("History changed during deletion; retry.")
++				raise ValueError("History changed during update; retry.")
++			if before_commit:
++				before_commit()
++				if path.read_bytes() != original:
++					raise ValueError("Favorite saved but history changed; reload history.")
+ 			os.replace(temporary, path)
+ 		finally:
+ 			if os.path.exists(temporary):
+@@ -253,6 +268,52 @@ def delete_history_command(path, command):
+ 	return removed
+ 
+ 
++def prompt_edit(command):
++	"""Use Bash Readline on the controlling terminal. Never parse the input as code."""
++	if len(command.splitlines()) != 1 or '\n' in command or '\r' in command:
++		raise ValueError("Only single-line commands can be edited.")
++	script = """
++IFS= read -r original || exit 1
++printf '%s\\n' 'Editing a synced favorite withdraws its cloud approval.' >&2
++IFS= read -e -r -i "$original" -p 'Edit all local matches (Enter saves, Ctrl-C cancels) > ' edited </dev/tty || exit 2
++printf '%s' "$edited"
++"""
++	try:
++		with open("/dev/tty", "w") as tty:
++			result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script],
++				env={k:v for k,v in os.environ.items() if k != "BASH_ENV"},
++				input=command+"\n", text=True, stdout=subprocess.PIPE, stderr=tty)
++	except KeyboardInterrupt:
++		return None
++	if result.returncode in (2, 130, -2):
++		return None
++	if result.returncode:
++		raise ValueError("Unable to open Bash editor.")
++	return result.stdout
++
++
++def edit_entry(path, old, new):
++	if (not new.strip() or new.splitlines() != [new] or "\0" in new
++			or re.fullmatch(r"#[0-9]+", new)):
++		raise ValueError("Enter one nonempty command, not a history timestamp.")
++	favorites = read_favorites(favorites_path())
++	priorities = read_priorities()
++	if new in favorites or new in priorities:
++		raise ValueError("That favorite already exists.")
++	def save_favorite():
++		FavoritesBridge(favorites_path()).update(old, replacement=new)
++		if old in priorities:
++			priorities[priorities.index(old)] = new
++			write_priorities(priorities)
++
++	count = rewrite_history(path, old, new, save_favorite if old in favorites else None)
++	if not count:
++		if old not in favorites:
++			raise ValueError("Command no longer exists locally.")
++		save_favorite()
++	return count
++
++
+ def delete_entry(path, command):
+ 	# Preflight favorites so malformed data is never silently discarded.
+ 	favorite_file = favorites_path()
+@@ -526,12 +587,12 @@ def pick_loop(entries, query, favorites_only, enter_action, history_path, positi
+ 			 "--bind=right:show-preview,left:hide-preview,ctrl-o:toggle-preview,alt-right:preview-page-down,alt-left:preview-page-up,pgup:page-up,pgdn:page-down",
+ 			 "--padding=0,2,0,2", "--height=90%", "--border=rounded", "--prompt=vault › ", "--print-query",
+ 			 "--border-label= CMDVAULT / " + view.upper() + " / " + SORT_MODES[sort_mode].upper() + " ",
+-			 "--header=→ PREVIEW · ← CLOSE · CTRL-O TOGGLE PREVIEW · ALT-SHIFT-S SORT · ALT-SHIFT-H HELP · CTRL-G GLOBAL · SHIFT-ALT-F GLOBAL FAVORITES · CTRL-F FAVORITES · CTRL-L LOCAL · CTRL-P PRIORITY · CTRL-R SYNC" +
++			 "--header=CTRL-E EDIT · → PREVIEW · ← CLOSE · CTRL-O TOGGLE PREVIEW · ALT-SHIFT-S SORT · ALT-SHIFT-H HELP · CTRL-G GLOBAL · SHIFT-ALT-F GLOBAL FAVORITES · CTRL-F FAVORITES · CTRL-L LOCAL · CTRL-P PRIORITY · CTRL-R SYNC" +
+ 			 f"\n{warnings} possible secret(s): red rows. Review and use CTRL-D to remove." + visible_notice,
+ 			 "--sync", "--with-shell=bash -c",
+ 			 "--bind=result:last+pos(" + str(position) + ")+unbind(result)",
+ 			 '--bind=focus:execute-silent(printf "%s" "$FZF_POS" > "$CMDVAULT_POSITION_FILE")',
+-			 "--expect=alt-S,alt-F,ctrl-s,alt-f,ctrl-y,ctrl-d,ctrl-g,ctrl-f,ctrl-l,ctrl-p,alt-up,alt-down,ctrl-r", "--query=" + query],
++			 "--expect=alt-S,alt-F,ctrl-s,alt-f,ctrl-y,ctrl-e,ctrl-d,ctrl-g,ctrl-f,ctrl-l,ctrl-p,alt-up,alt-down,ctrl-r", "--query=" + query],
+ 			input=rows, capture_output=True, text=True, env=env,
+ 		)
+ 		if result.returncode in (1, 130):
+@@ -542,7 +603,7 @@ def pick_loop(entries, query, favorites_only, enter_action, history_path, positi
+ 
+ 		valid_keys = {
+ 			"",
+-			"ctrl-s", "alt-f", "ctrl-y", "ctrl-d",
++			"ctrl-s", "alt-f", "ctrl-y", "ctrl-e", "ctrl-d",
+ 			"ctrl-g", "alt-F", "ctrl-f", "ctrl-l", "ctrl-p",
+ 			"alt-up", "alt-down", "ctrl-r", "alt-S",
+ 		}
+@@ -607,6 +668,28 @@ def pick_loop(entries, query, favorites_only, enter_action, history_path, positi
+ 			position = max(1, int(position_path.read_text(encoding='utf-8')))
+ 		except (OSError, ValueError):
+ 			position = index + 1
++		if key == "ctrl-e":
++			if view.startswith("global"):
++				notice = "\nEditing is local. Switch to LOCAL (Ctrl-L)."
++				continue
++			if len(selected_rows) != 1 or _sync_thread is not None:
++				notice = "\nSelect one command and wait for any active sync."
++				continue
++			old = displayed_entries[index].command
++			target = history_path or Path(os.environ.get("HISTFILE") or Path.home() / ".bash_history")
++			try:
++				new = prompt_edit(old)
++				if new is None or new == old:
++					notice = "\nNo changes."
++					continue
++				count = edit_entry(target, old, new)
++				notice = f"\nSaved locally ({count} history matches)."
++			except (OSError, ValueError) as error:
++				notice = "\nSave failed or partial: " + display(str(error))
++			history = target.read_text(encoding="utf-8") if target.exists() and not favorites_only else ""
++			local_entries[:] = entries_from(history, read_favorites(favorites_path()))
++			global_entries = None
++			continue
+ 		if key == "ctrl-p":
+ 			try:
+ 				promoted = toggle_priority_favorite(displayed_entries[index].command)
+diff --git a/src/sync/favorites.py b/src/sync/favorites.py
+index c8ce334..5d0dd37 100644
+--- a/src/sync/favorites.py
++++ b/src/sync/favorites.py
+@@ -13,6 +13,7 @@ from pathlib import Path
+ import sqlite3
+ import tempfile
+ from typing import Iterator, List, Optional
++from ..models import SyncState
+ from ..database import transaction, utc_now
+ from .store import LocalStore, natural_key, text_value
+ 
+@@ -100,8 +101,12 @@ class FavoritesBridge:
+             store.reconcile_favorites(commands)
+             return commands
+ 
+-    def update(self, command: str, *, remove: bool = False, delete_record: bool = False) -> None:
++    def update(self, command: str, *, remove: bool = False, delete_record: bool = False, replacement: Optional[str] = None) -> None:
+         text_value(command)
++        if replacement is not None:
++            text_value(replacement)
++            if remove or delete_record:
++                raise ValueError("Cannot replace and delete together")
+         if delete_record and not self.path.exists() and not self.database_path.exists():
+             return
+         with self._lock():
+@@ -113,11 +118,26 @@ class FavoritesBridge:
+                 self._recover(store)
+                 raw = self._raw()
+                 commands = parse_favorites(raw)
+-                target = [item for item in commands if item != command] if remove else list(dict.fromkeys([*commands,command]))
++                if replacement is not None:
++                    if command not in commands or replacement in commands:
++                        raise ValueError("Favorite changed or target already exists")
++                    target = [replacement if item == command else item for item in commands]
++                else:
++                    target = [item for item in commands if item != command] if remove else list(dict.fromkeys([*commands,command]))
+                 target_json = json.dumps(target,ensure_ascii=False,indent=2)+'\n'
+                 with transaction(store.connection):
+                     store._reconcile_favorites(commands)
+-                    store._reconcile_favorites(target)
++                    if replacement is not None:
++                        if store.connection.execute('SELECT 1 FROM cv_records WHERE natural_key=?',
++                                (natural_key('command',replacement),)).fetchone():
++                            raise ValueError("This command already has sync metadata.")
++                        uid = store.connection.execute('SELECT uuid FROM cv_records WHERE natural_key=?',
++                            (natural_key('command',command),)).fetchone()[0]
++                        # Never reuse approval for a different command body.
++                        store._change_state(uid, SyncState.LOCAL_ONLY)
++                        store._edit_command(uid, replacement)
++                    else:
++                        store._reconcile_favorites(target)
+                     if delete_record:
+                         row = store.connection.execute('SELECT uuid FROM cv_records WHERE natural_key=?',
+                             (natural_key('command',command),)).fetchone()
+diff --git a/src/sync/store.py b/src/sync/store.py
+index e459304..c9a6109 100644
+--- a/src/sync/store.py
++++ b/src/sync/store.py
+@@ -98,15 +98,18 @@ class LocalStore:
+     def edit_command(self, record_uuid: str, command: str) -> Record:
+         text_value(command)
+         with transaction(self.connection):
+-            record = self._active(record_uuid,'command')
+-            if record.data['command'] == command:
+-                return record
+-            data = dict(record.data,command=command)
+-            self.connection.execute('''UPDATE cv_records SET natural_key=?,data=?,
+-                revision=revision+1,updated_at=? WHERE uuid=?''',
+-                (natural_key('command',command),json.dumps(data,ensure_ascii=False),utc_now(),record_uuid))
+-            self._queue_change(record_uuid)
+-            return self.get(record_uuid)
++            return self._edit_command(record_uuid, command)
++
++    def _edit_command(self, record_uuid: str, command: str) -> Record:
++        record = self._active(record_uuid,'command')
++        if record.data['command'] == command:
++            return record
++        data = dict(record.data,command=command)
++        self.connection.execute('''UPDATE cv_records SET natural_key=?,data=?,
++            revision=revision+1,updated_at=? WHERE uuid=?''',
++            (natural_key('command',command),json.dumps(data,ensure_ascii=False),utc_now(),record_uuid))
++        self._queue_change(record_uuid)
++        return self.get(record_uuid)
+ 
+     def put_tag(self, name: str) -> Record:
+         text_value(name)
+diff --git a/src/visuals/picker.py b/src/visuals/picker.py
+index 4ef44a9..c5a1c26 100644
+--- a/src/visuals/picker.py
++++ b/src/visuals/picker.py
+@@ -115,6 +115,7 @@ HELP_LINES = (
+     "ENTER       Run or select the highlighted command",
+     "CTRL-S      Save favorite (stay in picker)",
+     "ALT-F       Save favorite (alternative shortcut)",
++    "CTRL-E      Edit one local command (Enter saves, Ctrl-C cancels)",
+     "CTRL-D      Permanently delete selected command",
+     "CTRL-Y      Copy selected command",
+     "CTRL-R      Synchronize approved commands with Cloud Sync",
+diff --git a/tests/test_edit_local.py b/tests/test_edit_local.py
+new file mode 100644
+index 0000000..c9dae4d
+--- /dev/null
++++ b/tests/test_edit_local.py
+@@ -0,0 +1,73 @@
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from test_cmdvault import vault
++from src.models import SyncState
++from src.security.secrets import CommandSecretScanner
++from src.sync.store import LocalStore
++
++OLD = 'cmake --build build -j'
++NEW = OLD + '"$(nproc)"'
++
++
++class EditTests(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        env = patch.dict(os.environ, XDG_DATA_HOME=tmp.name)
++        env.start()
++        self.addCleanup(env.stop)
++        self.path = Path(tmp.name) / "history"
++        self.path.write_bytes((OLD + '\r\n#123\nkeep\n#456\n' + OLD).encode())
++        self.fav = vault.favorites_path()
++
++    def test_exact_timestamp_and_literal(self):
++        self.assertEqual(vault.edit_entry(self.path, OLD, NEW), 2)
++        self.assertEqual(self.path.read_bytes(), (NEW + '\r\n#123\nkeep\n#456\n' + NEW).encode())
++
++    def test_favorite_and_tag(self):
++        vault.toggle_priority_favorite(OLD)
++        vault.toggle_priority_favorite('pwd')
++        db = vault.FavoritesBridge(self.fav).database_path
++        with LocalStore(db) as store:
++            uid = next(r.uuid for r in store.records('command') if r.data['command'] == OLD)
++            link = store.link_tag(uid, store.put_tag("build").uuid)
++            store.set_sync_state(uid, SyncState.ELIGIBLE, scanner=CommandSecretScanner())
++        vault.edit_entry(self.path, OLD, NEW)
++        self.assertEqual(vault.read_favorites(self.fav), [NEW, 'pwd'])
++        self.assertEqual(vault.read_priorities(), ['pwd', NEW])
++        with LocalStore(db) as store:
++            self.assertEqual(store.get(uid).data['command'], NEW)
++            self.assertEqual(store.get(link.uuid).data['command_uuid'], uid)
++            self.assertEqual(store.get(uid).sync_state, SyncState.LOCAL_ONLY)
++            self.assertEqual(store.connection.execute(
++                "SELECT operation FROM cv_outbox WHERE record_uuid=?", (uid,)).fetchone()[0], 'delete')
++
++    def test_reject_invalid_or_duplicate(self):
++        before = self.path.read_bytes()
++        for bad in ('', ' ', '#123', 'keep', 'a\nb', 'a\0b'):
++            with self.assertRaises(ValueError):
++                vault.edit_entry(self.path, OLD, bad)
++        self.assertEqual(before, self.path.read_bytes())
++
++    def test_only_favorite(self):
++        vault.update_favorite(self.fav, 'ls')
++        self.assertEqual(vault.edit_entry(self.path, 'ls', 'ls -la'), 0)
++        self.assertEqual(vault.read_favorites(self.fav), ['ls -la'])
++
++    def test_picker_does_not_run_on_save_or_cancel(self):
++        for result in (None, NEW):
++            entries = vault.entries_from(self.path.read_text(), [])
++            responses = [subprocess.CompletedProcess([], 0, 'cmake\nctrl-e\n0\trow\n'),
++                         subprocess.CompletedProcess([], 130, '')]
++            with patch.object(vault, 'prompt_edit', return_value=result), \
++                 patch.object(vault.shutil, 'which', return_value='fzf'), \
++                 patch.object(vault.sys.stdin, 'isatty', return_value=False), \
++                 patch.object(vault.subprocess, 'run', side_effect=responses) as run:
++                self.assertIsNone(vault.pick(entries, 'cmake', False, history_path=self.path))
++                self.assertIn('--query=cmake', run.call_args.args[0])
++                self.assertIn(result or OLD, [e.command for e in entries])

@@ -98,15 +98,18 @@ class LocalStore:
     def edit_command(self, record_uuid: str, command: str) -> Record:
         text_value(command)
         with transaction(self.connection):
-            record = self._active(record_uuid,'command')
-            if record.data['command'] == command:
-                return record
-            data = dict(record.data,command=command)
-            self.connection.execute('''UPDATE cv_records SET natural_key=?,data=?,
-                revision=revision+1,updated_at=? WHERE uuid=?''',
-                (natural_key('command',command),json.dumps(data,ensure_ascii=False),utc_now(),record_uuid))
-            self._queue_change(record_uuid)
-            return self.get(record_uuid)
+            return self._edit_command(record_uuid, command)
+
+    def _edit_command(self, record_uuid: str, command: str) -> Record:
+        record = self._active(record_uuid,'command')
+        if record.data['command'] == command:
+            return record
+        data = dict(record.data,command=command)
+        self.connection.execute('''UPDATE cv_records SET natural_key=?,data=?,
+            revision=revision+1,updated_at=? WHERE uuid=?''',
+            (natural_key('command',command),json.dumps(data,ensure_ascii=False),utc_now(),record_uuid))
+        self._queue_change(record_uuid)
+        return self.get(record_uuid)
 
     def put_tag(self, name: str) -> Record:
         text_value(name)

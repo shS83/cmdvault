@@ -115,6 +115,7 @@ HELP_LINES = (
     "ENTER       Run or select the highlighted command",
     "CTRL-S      Save favorite (stay in picker)",
     "ALT-F       Save favorite (alternative shortcut)",
+    "CTRL-E      Edit one local command (Enter saves, Ctrl-C cancels)",
     "CTRL-D      Permanently delete selected command",
     "CTRL-Y      Copy selected command",
     "CTRL-R      Synchronize approved commands with Cloud Sync",

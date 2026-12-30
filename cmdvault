@@ -199,8 +199,8 @@ def update_favorite(path, command, remove=False):
 	FavoritesBridge(path).update(command,remove=remove)
 
 
-def history_without(text, command):
-	"""Remove exact logical entries, preserving untouched bytes and timestamps."""
+def history_without(text, command, replacement=None):
+	"""Remove or replace exact logical entries, preserving untouched bytes and timestamps."""
 	blocks = []
 	pending = None
 	for line in text.splitlines(keepends=True):
@@ -220,6 +220,10 @@ def history_without(text, command):
 		body = block[1:] if re.fullmatch(r"#[0-9]+", block[0].rstrip("\r\n")) else block
 		value = "\n".join(line.rstrip("\r\n") for line in body)
 		if value == command:
+			if replacement is not None:
+				kept.extend(block[:-len(body)])
+				last = body[-1]
+				kept.append(replacement + last[len(last.rstrip("\r\n")):])
 			removed += 1
 		else:
 			kept.extend(block)
@@ -227,7 +231,11 @@ def history_without(text, command):
 
 
 def delete_history_command(path, command):
-	"""Delete all exact matches without creating a backup containing the secret."""
+	return rewrite_history(path, command)
+
+
+def rewrite_history(path, command, replacement=None, before_commit=None):
+	"""Delete or replace all exact matches without creating a backup containing the secret."""
 	import fcntl
 	path = path.expanduser().resolve()
 	if not path.exists():
@@ -235,7 +243,10 @@ def delete_history_command(path, command):
 	with open(str(path) + ".cmdvault.lock", "a", encoding="utf-8") as lock:
 		fcntl.flock(lock, fcntl.LOCK_EX)
 		original = path.read_bytes()
-		cleaned, removed = history_without(original.decode("utf-8"), command)
+		text = original.decode("utf-8")
+		if replacement is not None and replacement in history_commands(text):
+			raise ValueError("That command already exists in history.")
+		cleaned, removed = history_without(text, command, replacement)
 		if not removed:
 			return 0
 		fd, temporary = tempfile.mkstemp(prefix=".cmdvault-history-", dir=path.parent)
@@ -245,12 +256,62 @@ def delete_history_command(path, command):
 				output.flush()
 				os.fsync(output.fileno())
 			if path.read_bytes() != original:
-				raise ValueError("History changed during deletion; retry.")
+				raise ValueError("History changed during update; retry.")
+			if before_commit:
+				before_commit()
+				if path.read_bytes() != original:
+					raise ValueError("Favorite saved but history changed; reload history.")
 			os.replace(temporary, path)
 		finally:
 			if os.path.exists(temporary):
 				os.unlink(temporary)
 	return removed
+
+
+def prompt_edit(command):
+	"""Use Bash Readline on the controlling terminal. Never parse the input as code."""
+	if len(command.splitlines()) != 1 or '\n' in command or '\r' in command:
+		raise ValueError("Only single-line commands can be edited.")
+	script = """
+IFS= read -r original || exit 1
+printf '%s\\n' 'Editing a synced favorite withdraws its cloud approval.' >&2
+IFS= read -e -r -i "$original" -p 'Edit all local matches (Enter saves, Ctrl-C cancels) > ' edited </dev/tty || exit 2
+printf '%s' "$edited"
+"""
+	try:
+		with open("/dev/tty", "w") as tty:
+			result = subprocess.run(["bash", "--noprofile", "--norc", "-c", script],
+				env={k:v for k,v in os.environ.items() if k != "BASH_ENV"},
+				input=command+"\n", text=True, stdout=subprocess.PIPE, stderr=tty)
+	except KeyboardInterrupt:
+		return None
+	if result.returncode in (2, 130, -2):
+		return None
+	if result.returncode:
+		raise ValueError("Unable to open Bash editor.")
+	return result.stdout
+
+
+def edit_entry(path, old, new):
+	if (not new.strip() or new.splitlines() != [new] or "\0" in new
+			or re.fullmatch(r"#[0-9]+", new)):
+		raise ValueError("Enter one nonempty command, not a history timestamp.")
+	favorites = read_favorites(favorites_path())
+	priorities = read_priorities()
+	if new in favorites or new in priorities:
+		raise ValueError("That favorite already exists.")
+	def save_favorite():
+		FavoritesBridge(favorites_path()).update(old, replacement=new)
+		if old in priorities:
+			priorities[priorities.index(old)] = new
+			write_priorities(priorities)
+
+	count = rewrite_history(path, old, new, save_favorite if old in favorites else None)
+	if not count:
+		if old not in favorites:
+			raise ValueError("Command no longer exists locally.")
+		save_favorite()
+	return count
 
 
 def delete_entry(path, command):
@@ -526,12 +587,12 @@ def pick_loop(entries, query, favorites_only, enter_action, history_path, positi
 			 "--bind=right:show-preview,left:hide-preview,ctrl-o:toggle-preview,alt-right:preview-page-down,alt-left:preview-page-up,pgup:page-up,pgdn:page-down",
 			 "--padding=0,2,0,2", "--height=90%", "--border=rounded", "--prompt=vault › ", "--print-query",
 			 "--border-label= CMDVAULT / " + view.upper() + " / " + SORT_MODES[sort_mode].upper() + " ",
-			 "--header=→ PREVIEW · ← CLOSE · CTRL-O TOGGLE PREVIEW · ALT-SHIFT-S SORT · ALT-SHIFT-H HELP · CTRL-G GLOBAL · SHIFT-ALT-F GLOBAL FAVORITES · CTRL-F FAVORITES · CTRL-L LOCAL · CTRL-P PRIORITY · CTRL-R SYNC" +
+			 "--header=CTRL-E EDIT · → PREVIEW · ← CLOSE · CTRL-O TOGGLE PREVIEW · ALT-SHIFT-S SORT · ALT-SHIFT-H HELP · CTRL-G GLOBAL · SHIFT-ALT-F GLOBAL FAVORITES · CTRL-F FAVORITES · CTRL-L LOCAL · CTRL-P PRIORITY · CTRL-R SYNC" +
 			 f"\n{warnings} possible secret(s): red rows. Review and use CTRL-D to remove." + visible_notice,
 			 "--sync", "--with-shell=bash -c",
 			 "--bind=result:last+pos(" + str(position) + ")+unbind(result)",
 			 '--bind=focus:execute-silent(printf "%s" "$FZF_POS" > "$CMDVAULT_POSITION_FILE")',
-			 "--expect=alt-S,alt-F,ctrl-s,alt-f,ctrl-y,ctrl-d,ctrl-g,ctrl-f,ctrl-l,ctrl-p,alt-up,alt-down,ctrl-r", "--query=" + query],
+			 "--expect=alt-S,alt-F,ctrl-s,alt-f,ctrl-y,ctrl-e,ctrl-d,ctrl-g,ctrl-f,ctrl-l,ctrl-p,alt-up,alt-down,ctrl-r", "--query=" + query],
 			input=rows, capture_output=True, text=True, env=env,
 		)
 		if result.returncode in (1, 130):
@@ -542,7 +603,7 @@ def pick_loop(entries, query, favorites_only, enter_action, history_path, positi
 
 		valid_keys = {
 			"",
-			"ctrl-s", "alt-f", "ctrl-y", "ctrl-d",
+			"ctrl-s", "alt-f", "ctrl-y", "ctrl-e", "ctrl-d",
 			"ctrl-g", "alt-F", "ctrl-f", "ctrl-l", "ctrl-p",
 			"alt-up", "alt-down", "ctrl-r", "alt-S",
 		}
@@ -607,6 +668,28 @@ def pick_loop(entries, query, favorites_only, enter_action, history_path, positi
 			position = max(1, int(position_path.read_text(encoding='utf-8')))
 		except (OSError, ValueError):
 			position = index + 1
+		if key == "ctrl-e":
+			if view.startswith("global"):
+				notice = "\nEditing is local. Switch to LOCAL (Ctrl-L)."
+				continue
+			if len(selected_rows) != 1 or _sync_thread is not None:
+				notice = "\nSelect one command and wait for any active sync."
+				continue
+			old = displayed_entries[index].command
+			target = history_path or Path(os.environ.get("HISTFILE") or Path.home() / ".bash_history")
+			try:
+				new = prompt_edit(old)
+				if new is None or new == old:
+					notice = "\nNo changes."
+					continue
+				count = edit_entry(target, old, new)
+				notice = f"\nSaved locally ({count} history matches)."
+			except (OSError, ValueError) as error:
+				notice = "\nSave failed or partial: " + display(str(error))
+			history = target.read_text(encoding="utf-8") if target.exists() and not favorites_only else ""
+			local_entries[:] = entries_from(history, read_favorites(favorites_path()))
+			global_entries = None
+			continue
 		if key == "ctrl-p":
 			try:
 				promoted = toggle_priority_favorite(displayed_entries[index].command)

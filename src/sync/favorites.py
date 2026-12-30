@@ -13,6 +13,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 from typing import Iterator, List, Optional
+from ..models import SyncState
 from ..database import transaction, utc_now
 from .store import LocalStore, natural_key, text_value
 
@@ -100,8 +101,12 @@ class FavoritesBridge:
             store.reconcile_favorites(commands)
             return commands
 
-    def update(self, command: str, *, remove: bool = False, delete_record: bool = False) -> None:
+    def update(self, command: str, *, remove: bool = False, delete_record: bool = False, replacement: Optional[str] = None) -> None:
         text_value(command)
+        if replacement is not None:
+            text_value(replacement)
+            if remove or delete_record:
+                raise ValueError("Cannot replace and delete together")
         if delete_record and not self.path.exists() and not self.database_path.exists():
             return
         with self._lock():
@@ -113,11 +118,26 @@ class FavoritesBridge:
                 self._recover(store)
                 raw = self._raw()
                 commands = parse_favorites(raw)
-                target = [item for item in commands if item != command] if remove else list(dict.fromkeys([*commands,command]))
+                if replacement is not None:
+                    if command not in commands or replacement in commands:
+                        raise ValueError("Favorite changed or target already exists")
+                    target = [replacement if item == command else item for item in commands]
+                else:
+                    target = [item for item in commands if item != command] if remove else list(dict.fromkeys([*commands,command]))
                 target_json = json.dumps(target,ensure_ascii=False,indent=2)+'\n'
                 with transaction(store.connection):
                     store._reconcile_favorites(commands)
-                    store._reconcile_favorites(target)
+                    if replacement is not None:
+                        if store.connection.execute('SELECT 1 FROM cv_records WHERE natural_key=?',
+                                (natural_key('command',replacement),)).fetchone():
+                            raise ValueError("This command already has sync metadata.")
+                        uid = store.connection.execute('SELECT uuid FROM cv_records WHERE natural_key=?',
+                            (natural_key('command',command),)).fetchone()[0]
+                        # Never reuse approval for a different command body.
+                        store._change_state(uid, SyncState.LOCAL_ONLY)
+                        store._edit_command(uid, replacement)
+                    else:
+                        store._reconcile_favorites(target)
                     if delete_record:
                         row = store.connection.execute('SELECT uuid FROM cv_records WHERE natural_key=?',
                             (natural_key('command',command),)).fetchone()
