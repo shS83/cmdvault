@@ -373,6 +373,7 @@ def run_picker(argv: Sequence[str], *, input: str, env: Mapping[str, str],
                 emit(PIXEL_QUERY)
             from .sixel import footer_rows
             picker_args = with_pulse_margin(argv, rows, columns, footer_rows(rows) if sixel else PULSE_RESERVED_ROWS)
+            startup = bytearray()
             process = subprocess.Popen(picker_args,stdin=source,stdout=result,stderr=slave,
                                        env=env,preexec_fn=child_terminal,close_fds=True)
             os.close(slave)
@@ -492,6 +493,8 @@ def run_picker(argv: Sequence[str], *, input: str, env: Mapping[str, str],
                         break
                     if not data:
                         break
+                    if len(startup) < 512:
+                        startup.extend(data[:512 - len(startup)])
                     if not help_visible and not error_visible:
                         write_all(terminal,data)
                     previous_erasures = boundary.erasures
@@ -574,7 +577,13 @@ def run_picker(argv: Sequence[str], *, input: str, env: Mapping[str, str],
                     break
             code = process.wait()
             result.seek(0)
-            return subprocess.CompletedProcess(argv,code,result.read().decode('utf-8'),'')
+            # Only relay a plain initial fzf error, never a screen of history.
+            diagnostic = ''
+            if code == 2 and startup:
+                first = bytes(startup).splitlines()[0]
+                if re.fullmatch(rb'(?:unknown option|unsupported key|unknown action|invalid [a-z -]+): [ -~]{1,240}', first):
+                    diagnostic = first.decode('ascii')
+            return subprocess.CompletedProcess(argv,code,result.read().decode('utf-8'),diagnostic)
     finally:
         from .terminal import restore_terminal
         # A second interrupt must not abort recovery while the tty is raw.
