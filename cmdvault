@@ -484,6 +484,21 @@ def _cv_write_sync_status(path, state, message=""):
     os.replace(tmp, path)
 
 
+def _fzf_compat(fzf, env):
+	"""Probe with a synthetic row only. Never send history to a test process."""
+	modern = ["--with-shell=bash -c", "--bind=result:last+pos(1)+unbind(result)"]
+	try:
+		probe = subprocess.run([fzf, "--filter=cmdvault", *modern], input="cmdvault\n",
+			text=True, capture_output=True, env=env, timeout=5)
+	except subprocess.TimeoutExpired as exc:
+		raise ValueError("fzf option check timed out") from exc
+	if probe.returncode == 0:
+		return ["--with-shell=bash -c"], "result"
+	# Older fzf releases use SHELL for preview and execute-silent actions.
+	env["SHELL"] = shutil.which("bash") or "/bin/bash"
+	return [], "load"
+
+
 def pick_loop(entries, query, favorites_only, enter_action, history_path, position_path):
 	local_entries = entries
 	global_entries = None
@@ -493,6 +508,7 @@ def pick_loop(entries, query, favorites_only, enter_action, history_path, positi
 	env = os.environ.copy()
 	env.pop("FZF_DEFAULT_OPTS", None)
 	env.pop("FZF_DEFAULT_OPTS_FILE", None)
+	shell_options, position_event = _fzf_compat(fzf, env)
 	env['CMDVAULT_POSITION_FILE'] = str(position_path)
 	position = 1
 	caps = detect(sys.stderr)
@@ -589,8 +605,8 @@ def pick_loop(entries, query, favorites_only, enter_action, history_path, positi
 			 "--border-label= CMDVAULT / " + view.upper() + " / " + SORT_MODES[sort_mode].upper() + " ",
 			 "--header=CTRL-E EDIT · → PREVIEW · ← CLOSE · CTRL-O TOGGLE PREVIEW · ALT-SHIFT-S SORT · ALT-SHIFT-H HELP · CTRL-G GLOBAL · SHIFT-ALT-F GLOBAL FAVORITES · CTRL-F FAVORITES · CTRL-L LOCAL · CTRL-P PRIORITY · CTRL-R SYNC" +
 			 f"\n{warnings} possible secret(s): red rows. Review and use CTRL-D to remove." + visible_notice,
-			 "--sync", "--with-shell=bash -c",
-			 "--bind=result:last+pos(" + str(position) + ")+unbind(result)",
+			 "--sync", *shell_options,
+			 f"--bind={position_event}:last+pos({position})+unbind({position_event})",
 			 '--bind=focus:execute-silent(printf "%s" "$FZF_POS" > "$CMDVAULT_POSITION_FILE")',
 			 "--expect=alt-S,alt-F,ctrl-s,alt-f,ctrl-y,ctrl-e,ctrl-d,ctrl-g,ctrl-f,ctrl-l,ctrl-p,alt-up,alt-down,ctrl-r", "--query=" + query],
 			input=rows, capture_output=True, text=True, env=env,
@@ -598,7 +614,8 @@ def pick_loop(entries, query, favorites_only, enter_action, history_path, positi
 		if result.returncode in (1, 130):
 			return None
 		if result.returncode:
-			raise ValueError("fzf failed: " + result.stderr.strip())
+			detail = result.stderr.strip() or "no diagnostic from terminal; check fzf --version"
+			raise ValueError(f"fzf failed (exit {result.returncode}): {detail}")
 		lines = result.stdout.splitlines()
 
 		valid_keys = {
